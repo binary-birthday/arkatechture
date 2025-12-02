@@ -1,0 +1,154 @@
+# Simple ETL Pipeline Example
+# This configuration demonstrates a basic ETL workflow
+
+name: simple_etl_pipeline
+description: A simple ETL pipeline that extracts, transforms, and loads data
+version: "1.0.0"
+
+# Pipeline execution settings
+max_parallel_tasks: 3
+fail_fast: true
+retry_failed_tasks: true
+
+# Global parameters available to all tasks
+params:
+  environment: ${ENVIRONMENT:development}
+  data_date: ${DATA_DATE:2024-01-01}
+  source_bucket: ${SOURCE_BUCKET:s3://source-data}
+  target_bucket: ${TARGET_BUCKET:s3://target-data}
+
+# Notifications (optional)
+notifications:
+  slack:
+    webhook_url: ${SLACK_WEBHOOK:}
+    on_failure: true
+    on_success: false
+  email:
+    recipients:
+      - data-team@company.com
+    on_failure: true
+
+# Pipeline tasks with dependencies
+tasks:
+  # Stage 1: Data extraction (can run in parallel)
+  - id: extract_users
+    name: Extract User Data
+    type: shell
+    command: |
+      python extract.py \
+        --source ${source_bucket}/users \
+        --date ${data_date} \
+        --output /data/raw/users
+    timeout: 1800
+    retries: 2
+    resources:
+      vcpus: 2
+      memory: 4096
+    env:
+      AWS_DEFAULT_REGION: us-east-1
+
+  - id: extract_transactions
+    name: Extract Transaction Data
+    type: shell
+    command: |
+      python extract.py \
+        --source ${source_bucket}/transactions \
+        --date ${data_date} \
+        --output /data/raw/transactions
+    timeout: 3600
+    retries: 2
+    resources:
+      vcpus: 4
+      memory: 8192
+
+  - id: extract_products
+    name: Extract Product Data
+    type: shell
+    command: |
+      python extract.py \
+        --source ${source_bucket}/products \
+        --date ${data_date} \
+        --output /data/raw/products
+    timeout: 1800
+    retries: 2
+    resources:
+      vcpus: 2
+      memory: 4096
+
+  # Stage 2: Data validation (depends on extraction)
+  - id: validate_data
+    name: Validate Extracted Data
+    type: python
+    command: validation.validators:run_validation
+    depends_on:
+      - extract_users
+      - extract_transactions
+      - extract_products
+    params:
+      input_paths:
+        - /data/raw/users
+        - /data/raw/transactions
+        - /data/raw/products
+      rules_file: /config/validation_rules.yaml
+    timeout: 900
+    resources:
+      vcpus: 2
+      memory: 4096
+
+  # Stage 3: Data transformation
+  - id: transform_users
+    name: Transform User Data
+    type: shell
+    command: python transform.py --type users --input /data/raw --output /data/transformed
+    depends_on:
+      - validate_data
+    timeout: 1800
+    resources:
+      vcpus: 2
+      memory: 4096
+
+  - id: transform_transactions
+    name: Transform Transaction Data
+    type: shell
+    command: python transform.py --type transactions --input /data/raw --output /data/transformed
+    depends_on:
+      - validate_data
+    timeout: 3600
+    resources:
+      vcpus: 4
+      memory: 16384
+
+  # Stage 4: Create aggregations (depends on transformations)
+  - id: aggregate_daily_metrics
+    name: Aggregate Daily Metrics
+    type: shell
+    command: |
+      python aggregate.py \
+        --users /data/transformed/users \
+        --transactions /data/transformed/transactions \
+        --output /data/aggregated/daily_metrics
+    depends_on:
+      - transform_users
+      - transform_transactions
+    timeout: 1800
+    resources:
+      vcpus: 4
+      memory: 8192
+
+  # Stage 5: Load to data warehouse
+  - id: load_to_warehouse
+    name: Load to Data Warehouse
+    type: shell
+    command: |
+      python load.py \
+        --source /data/aggregated \
+        --target ${target_bucket}/warehouse \
+        --date ${data_date}
+    depends_on:
+      - aggregate_daily_metrics
+    timeout: 3600
+    retries: 3
+    retry_delay: 60
+    resources:
+      vcpus: 2
+      memory: 4096

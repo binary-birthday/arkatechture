@@ -1,0 +1,193 @@
+# Machine Learning Training Pipeline
+# Uses AWS Batch with GPU instances for model training
+
+name: ml_training_pipeline
+description: ML model training pipeline with data preparation, training, and deployment
+version: "1.0.0"
+
+max_parallel_tasks: 5
+fail_fast: true
+retry_failed_tasks: true
+
+# Global parameters
+params:
+  experiment_name: ${EXPERIMENT_NAME:default_experiment}
+  model_version: ${MODEL_VERSION:v1}
+  training_date: ${TRAINING_DATE}
+  s3_bucket: ${ML_BUCKET}
+  mlflow_tracking_uri: ${MLFLOW_TRACKING_URI}
+
+# AWS Batch configuration with GPU support
+aws_batch:
+  job_queue: ml-training-queue
+  job_definition: ml-training-job
+  use_spot: true
+  spot_bid_percentage: 70
+  region: us-west-2
+
+# Task templates
+task_templates:
+  gpu_training:
+    type: shell
+    resources:
+      vcpus: 8
+      memory: 61440  # 60GB
+      gpu: 1
+    retries: 1
+    timeout: 14400  # 4 hours
+    env:
+      CUDA_VISIBLE_DEVICES: "0"
+      TF_FORCE_GPU_ALLOW_GROWTH: "true"
+
+  cpu_processing:
+    type: shell
+    resources:
+      vcpus: 4
+      memory: 16384
+    retries: 2
+    timeout: 3600
+
+tasks:
+  # Data Preparation Phase
+  - id: fetch_training_data
+    name: Fetch Training Data
+    template: cpu_processing
+    command: |
+      python -m ml.data.fetch \
+        --source s3://${s3_bucket}/raw/features \
+        --date-range 90d \
+        --output /data/training/raw
+
+  - id: fetch_labels
+    name: Fetch Labels
+    template: cpu_processing
+    command: |
+      python -m ml.data.fetch_labels \
+        --source s3://${s3_bucket}/labels \
+        --output /data/training/labels
+
+  - id: preprocess_features
+    name: Preprocess Features
+    template: cpu_processing
+    command: |
+      python -m ml.preprocessing.features \
+        --input /data/training/raw \
+        --config /config/feature_config.yaml \
+        --output /data/training/processed
+    depends_on:
+      - fetch_training_data
+
+  - id: create_train_test_split
+    name: Create Train/Test Split
+    template: cpu_processing
+    command: |
+      python -m ml.data.split \
+        --features /data/training/processed \
+        --labels /data/training/labels \
+        --test-size 0.2 \
+        --output /data/training/splits
+    depends_on:
+      - preprocess_features
+      - fetch_labels
+
+  # Model Training Phase
+  - id: train_model_v1
+    name: Train Model (Architecture V1)
+    template: gpu_training
+    command: |
+      python -m ml.training.train \
+        --config /config/model_v1.yaml \
+        --data /data/training/splits \
+        --experiment ${experiment_name} \
+        --mlflow-uri ${mlflow_tracking_uri} \
+        --output /models/v1
+    depends_on:
+      - create_train_test_split
+    params:
+      epochs: 100
+      batch_size: 256
+      learning_rate: 0.001
+
+  - id: train_model_v2
+    name: Train Model (Architecture V2)
+    template: gpu_training
+    command: |
+      python -m ml.training.train \
+        --config /config/model_v2.yaml \
+        --data /data/training/splits \
+        --experiment ${experiment_name} \
+        --mlflow-uri ${mlflow_tracking_uri} \
+        --output /models/v2
+    depends_on:
+      - create_train_test_split
+    params:
+      epochs: 100
+      batch_size: 128
+      learning_rate: 0.0005
+
+  # Model Evaluation Phase
+  - id: evaluate_v1
+    name: Evaluate Model V1
+    template: cpu_processing
+    command: |
+      python -m ml.evaluation.evaluate \
+        --model /models/v1 \
+        --test-data /data/training/splits/test \
+        --output /evaluations/v1
+    depends_on:
+      - train_model_v1
+
+  - id: evaluate_v2
+    name: Evaluate Model V2
+    template: cpu_processing
+    command: |
+      python -m ml.evaluation.evaluate \
+        --model /models/v2 \
+        --test-data /data/training/splits/test \
+        --output /evaluations/v2
+    depends_on:
+      - train_model_v2
+
+  - id: compare_models
+    name: Compare Model Performance
+    template: cpu_processing
+    command: |
+      python -m ml.evaluation.compare \
+        --evaluations /evaluations \
+        --output /results/comparison.json \
+        --select-best
+    depends_on:
+      - evaluate_v1
+      - evaluate_v2
+
+  # Model Registration & Deployment
+  - id: register_model
+    name: Register Best Model
+    type: python
+    command: ml.registry:register_model
+    params:
+      comparison_results: /results/comparison.json
+      model_name: customer_churn_predictor
+      version: ${model_version}
+      mlflow_uri: ${mlflow_tracking_uri}
+    depends_on:
+      - compare_models
+    resources:
+      vcpus: 1
+      memory: 2048
+    timeout: 600
+
+  - id: deploy_to_staging
+    name: Deploy to Staging
+    type: shell
+    command: |
+      python -m ml.deployment.deploy \
+        --model-uri ${mlflow_tracking_uri}/models/customer_churn_predictor/${model_version} \
+        --environment staging \
+        --endpoint customer-churn-staging
+    depends_on:
+      - register_model
+    resources:
+      vcpus: 1
+      memory: 2048
+    timeout: 900

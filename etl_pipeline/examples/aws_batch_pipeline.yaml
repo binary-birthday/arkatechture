@@ -1,0 +1,293 @@
+# AWS Batch ETL Pipeline Configuration
+# Runs on EC2 Spot Instances for cost optimization
+
+name: aws_batch_etl_pipeline
+description: Production ETL pipeline running on AWS Batch with Spot instances
+version: "2.0.0"
+
+# Execution settings
+max_parallel_tasks: 10
+fail_fast: false  # Continue other branches on failure
+retry_failed_tasks: true
+
+# Schedule (cron expression)
+schedule: "0 2 * * *"  # Daily at 2 AM UTC
+
+# Tags for resource tracking
+tags:
+  team: data-engineering
+  project: customer-analytics
+  cost-center: DE-001
+
+# Global parameters
+params:
+  environment: ${ENVIRONMENT:production}
+  run_date: ${RUN_DATE}
+  aws_region: ${AWS_REGION:us-east-1}
+  data_lake_bucket: ${DATA_LAKE_BUCKET}
+  warehouse_host: ${WAREHOUSE_HOST}
+  warehouse_db: ${WAREHOUSE_DB:analytics}
+
+# AWS Batch configuration for Spot instances
+aws_batch:
+  job_queue: etl-spot-job-queue
+  job_definition: etl-job-definition
+  compute_environment: etl-spot-compute-env
+  use_spot: true
+  spot_bid_percentage: 80
+  region: ${AWS_REGION:us-east-1}
+
+# Task templates for reusability
+task_templates:
+  spark_job:
+    type: shell
+    resources:
+      vcpus: 4
+      memory: 16384
+    retries: 2
+    retry_delay: 60
+    timeout: 7200
+    env:
+      SPARK_HOME: /opt/spark
+      PYSPARK_PYTHON: python3
+
+  python_etl:
+    type: python
+    resources:
+      vcpus: 2
+      memory: 4096
+    retries: 1
+    timeout: 3600
+
+  data_quality:
+    type: shell
+    resources:
+      vcpus: 1
+      memory: 2048
+    timeout: 1800
+
+# Pipeline tasks
+tasks:
+  # ============================================
+  # STAGE 1: Data Ingestion (Parallel)
+  # ============================================
+
+  - id: ingest_clickstream
+    name: Ingest Clickstream Data
+    template: spark_job
+    command: |
+      spark-submit \
+        --master local[*] \
+        --conf spark.sql.adaptive.enabled=true \
+        /opt/etl/jobs/ingest_clickstream.py \
+        --date ${run_date} \
+        --source s3://${data_lake_bucket}/raw/clickstream \
+        --target s3://${data_lake_bucket}/bronze/clickstream
+    resources:
+      vcpus: 8
+      memory: 32768
+
+  - id: ingest_customer_data
+    name: Ingest Customer Master Data
+    template: python_etl
+    command: etl.ingestion:ingest_customers
+    params:
+      source_type: api
+      api_endpoint: ${CUSTOMER_API_ENDPOINT}
+      output_path: s3://${data_lake_bucket}/bronze/customers
+
+  - id: ingest_product_catalog
+    name: Ingest Product Catalog
+    template: python_etl
+    command: etl.ingestion:ingest_products
+    params:
+      source_type: database
+      connection_string: ${PRODUCT_DB_CONNECTION}
+      output_path: s3://${data_lake_bucket}/bronze/products
+
+  - id: ingest_orders
+    name: Ingest Order Data
+    template: spark_job
+    command: |
+      spark-submit /opt/etl/jobs/ingest_orders.py \
+        --date ${run_date} \
+        --source jdbc:postgresql://${warehouse_host}/${warehouse_db} \
+        --target s3://${data_lake_bucket}/bronze/orders
+    resources:
+      vcpus: 4
+      memory: 16384
+
+  # ============================================
+  # STAGE 2: Data Quality Checks
+  # ============================================
+
+  - id: dq_clickstream
+    name: Quality Check - Clickstream
+    template: data_quality
+    command: |
+      great_expectations checkpoint run clickstream_checkpoint \
+        --data-asset s3://${data_lake_bucket}/bronze/clickstream/${run_date}
+    depends_on:
+      - ingest_clickstream
+
+  - id: dq_customers
+    name: Quality Check - Customers
+    template: data_quality
+    command: |
+      great_expectations checkpoint run customers_checkpoint \
+        --data-asset s3://${data_lake_bucket}/bronze/customers
+    depends_on:
+      - ingest_customer_data
+
+  - id: dq_orders
+    name: Quality Check - Orders
+    template: data_quality
+    command: |
+      great_expectations checkpoint run orders_checkpoint \
+        --data-asset s3://${data_lake_bucket}/bronze/orders/${run_date}
+    depends_on:
+      - ingest_orders
+
+  # ============================================
+  # STAGE 3: Transformation (Silver Layer)
+  # ============================================
+
+  - id: transform_clickstream
+    name: Transform Clickstream to Sessions
+    template: spark_job
+    command: |
+      spark-submit /opt/etl/jobs/transform_sessions.py \
+        --input s3://${data_lake_bucket}/bronze/clickstream/${run_date} \
+        --output s3://${data_lake_bucket}/silver/sessions/${run_date}
+    depends_on:
+      - dq_clickstream
+    resources:
+      vcpus: 8
+      memory: 32768
+
+  - id: transform_customers
+    name: Transform Customer Profiles
+    template: spark_job
+    command: |
+      spark-submit /opt/etl/jobs/transform_customers.py \
+        --customers s3://${data_lake_bucket}/bronze/customers \
+        --orders s3://${data_lake_bucket}/bronze/orders \
+        --output s3://${data_lake_bucket}/silver/customer_profiles
+    depends_on:
+      - dq_customers
+      - dq_orders
+
+  - id: transform_orders
+    name: Transform Order Facts
+    template: spark_job
+    command: |
+      spark-submit /opt/etl/jobs/transform_orders.py \
+        --orders s3://${data_lake_bucket}/bronze/orders/${run_date} \
+        --products s3://${data_lake_bucket}/bronze/products \
+        --output s3://${data_lake_bucket}/silver/order_facts/${run_date}
+    depends_on:
+      - dq_orders
+      - ingest_product_catalog
+
+  # ============================================
+  # STAGE 4: Aggregation (Gold Layer)
+  # ============================================
+
+  - id: aggregate_customer_metrics
+    name: Aggregate Customer Metrics
+    template: spark_job
+    command: |
+      spark-submit /opt/etl/jobs/aggregate_customer_metrics.py \
+        --sessions s3://${data_lake_bucket}/silver/sessions \
+        --customers s3://${data_lake_bucket}/silver/customer_profiles \
+        --orders s3://${data_lake_bucket}/silver/order_facts \
+        --output s3://${data_lake_bucket}/gold/customer_metrics
+    depends_on:
+      - transform_clickstream
+      - transform_customers
+      - transform_orders
+    resources:
+      vcpus: 8
+      memory: 32768
+
+  - id: aggregate_product_metrics
+    name: Aggregate Product Metrics
+    template: spark_job
+    command: |
+      spark-submit /opt/etl/jobs/aggregate_product_metrics.py \
+        --orders s3://${data_lake_bucket}/silver/order_facts \
+        --sessions s3://${data_lake_bucket}/silver/sessions \
+        --output s3://${data_lake_bucket}/gold/product_metrics
+    depends_on:
+      - transform_clickstream
+      - transform_orders
+
+  # ============================================
+  # STAGE 5: Load to Data Warehouse
+  # ============================================
+
+  - id: load_customer_metrics
+    name: Load Customer Metrics to Warehouse
+    template: python_etl
+    command: etl.loaders:load_to_redshift
+    params:
+      source_path: s3://${data_lake_bucket}/gold/customer_metrics
+      target_table: analytics.customer_metrics
+      load_type: upsert
+      key_columns:
+        - customer_id
+        - metric_date
+    depends_on:
+      - aggregate_customer_metrics
+
+  - id: load_product_metrics
+    name: Load Product Metrics to Warehouse
+    template: python_etl
+    command: etl.loaders:load_to_redshift
+    params:
+      source_path: s3://${data_lake_bucket}/gold/product_metrics
+      target_table: analytics.product_metrics
+      load_type: upsert
+      key_columns:
+        - product_id
+        - metric_date
+    depends_on:
+      - aggregate_product_metrics
+
+  # ============================================
+  # STAGE 6: Post-Load Tasks
+  # ============================================
+
+  - id: refresh_materializations
+    name: Refresh Materialized Views
+    type: shell
+    command: |
+      psql -h ${warehouse_host} -d ${warehouse_db} -c "
+        REFRESH MATERIALIZED VIEW CONCURRENTLY analytics.mv_customer_summary;
+        REFRESH MATERIALIZED VIEW CONCURRENTLY analytics.mv_product_summary;
+        REFRESH MATERIALIZED VIEW CONCURRENTLY analytics.mv_daily_kpis;
+      "
+    depends_on:
+      - load_customer_metrics
+      - load_product_metrics
+    timeout: 1800
+    resources:
+      vcpus: 1
+      memory: 2048
+
+  - id: notify_completion
+    name: Send Completion Notification
+    type: python
+    command: etl.notifications:send_pipeline_summary
+    params:
+      pipeline_name: aws_batch_etl_pipeline
+      run_date: ${run_date}
+      channels:
+        - slack
+        - email
+    depends_on:
+      - refresh_materializations
+    resources:
+      vcpus: 1
+      memory: 1024
+    timeout: 300

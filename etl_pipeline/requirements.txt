@@ -1,0 +1,36 @@
+# ETL Pipeline Requirements
+
+# Core dependencies
+pyyaml>=6.0
+boto3>=1.28.0
+botocore>=1.31.0
+
+# Data processing
+pandas>=2.0.0
+pyarrow>=12.0.0
+
+# Async support
+aiohttp>=3.8.0
+aiobotocore>=2.5.0
+
+# CLI
+argparse
+
+# Logging and monitoring
+structlog>=23.1.0
+python-json-logger>=2.0.0
+
+# Utilities
+python-dateutil>=2.8.0
+tenacity>=8.2.0
+
+# Testing (optional, for development)
+# pytest>=7.0.0
+# pytest-asyncio>=0.21.0
+# pytest-cov>=4.0.0
+# moto>=4.0.0
+
+# Type checking (optional)
+# mypy>=1.4.0
+# types-PyYAML
+# boto3-stubs
