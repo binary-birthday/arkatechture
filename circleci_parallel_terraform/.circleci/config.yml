@@ -1,0 +1,144 @@
+# CircleCI Dynamic Configuration with Parallel Terraform Deployments
+#
+# This is the SETUP configuration that:
+# 1. Detects which clients have changes
+# 2. Generates a dynamic continuation config
+# 3. Triggers parallel Terraform plans for affected clients only
+#
+# Uses CircleCI's dynamic configuration feature:
+# https://circleci.com/docs/dynamic-config/
+
+version: 2.1
+
+setup: true
+
+orbs:
+  continuation: circleci/continuation@1.0.0
+
+parameters:
+  # Force run all clients (bypass diff detection)
+  force_all:
+    type: boolean
+    default: false
+
+  # Target environment filter
+  target_environment:
+    type: string
+    default: ""
+
+executors:
+  python:
+    docker:
+      - image: cimg/python:3.11
+    resource_class: small
+
+jobs:
+  detect-and-generate:
+    executor: python
+    steps:
+      - checkout
+
+      - run:
+          name: Install Dependencies
+          command: |
+            pip install pyyaml
+
+      - run:
+          name: Detect Changed Clients
+          working_directory: circleci_parallel_terraform
+          command: |
+            echo "=== Detecting Changes ==="
+            echo "Branch: ${CIRCLE_BRANCH}"
+            echo "Force All: << pipeline.parameters.force_all >>"
+
+            # Detect affected clients
+            if [ "<< pipeline.parameters.force_all >>" = "true" ]; then
+              python scripts/detect_changes.py \
+                --manifest manifests/clients.yaml \
+                --output json \
+                --all \
+                > /tmp/affected_clients.json
+            else
+              python scripts/detect_changes.py \
+                --manifest manifests/clients.yaml \
+                --base-branch main \
+                --output json \
+                > /tmp/affected_clients.json
+            fi
+
+            echo ""
+            echo "=== Affected Clients ==="
+            cat /tmp/affected_clients.json | python -m json.tool
+
+            # Count affected clients
+            AFFECTED_COUNT=$(cat /tmp/affected_clients.json | python -c "import json,sys; print(len(json.load(sys.stdin)))")
+            echo ""
+            echo "Total affected clients: ${AFFECTED_COUNT}"
+
+      - run:
+          name: Generate Dynamic Config
+          working_directory: circleci_parallel_terraform
+          command: |
+            echo "=== Generating CircleCI Configuration ==="
+
+            # Check if any clients are affected
+            AFFECTED_COUNT=$(cat /tmp/affected_clients.json | python -c "import json,sys; print(len(json.load(sys.stdin)))")
+
+            if [ "$AFFECTED_COUNT" -eq "0" ]; then
+              echo "No clients affected by changes. Generating skip config..."
+
+              cat > /tmp/continuation-config.yml << 'EOF'
+            version: 2.1
+            jobs:
+              no-changes:
+                docker:
+                  - image: cimg/base:current
+                resource_class: small
+                steps:
+                  - run:
+                      name: No Changes Detected
+                      command: |
+                        echo "=========================================="
+                        echo "  No Terraform changes detected!"
+                        echo "=========================================="
+                        echo ""
+                        echo "No client configurations were affected by"
+                        echo "the changes in this branch."
+                        echo ""
+                        echo "To force run all clients, trigger the pipeline"
+                        echo "with parameter: force_all=true"
+            workflows:
+              skip-workflow:
+                jobs:
+                  - no-changes
+            EOF
+            else
+              python scripts/generate_config.py \
+                --clients-json /tmp/affected_clients.json \
+                --output /tmp/continuation-config.yml
+            fi
+
+            echo ""
+            echo "=== Generated Configuration ==="
+            cat /tmp/continuation-config.yml
+
+      - store_artifacts:
+          path: /tmp/affected_clients.json
+          destination: affected-clients.json
+
+      - store_artifacts:
+          path: /tmp/continuation-config.yml
+          destination: continuation-config.yml
+
+      - continuation/continue:
+          configuration_path: /tmp/continuation-config.yml
+          parameters: '{}'
+
+workflows:
+  setup:
+    jobs:
+      - detect-and-generate:
+          filters:
+            branches:
+              ignore:
+                - /^dependabot\/.*/

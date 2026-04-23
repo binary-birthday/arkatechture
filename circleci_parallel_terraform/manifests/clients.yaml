@@ -1,0 +1,98 @@
+# Client Manifest
+# Defines all clients and their deployment configurations
+# Used by the dynamic pipeline generator to create parallel jobs
+
+clients:
+  acme_corp:
+    name: "Acme Corporation"
+    enabled: true
+    environments:
+      - dev
+      - staging
+      - prod
+    aws:
+      account_id: "111111111111"
+      region: "us-east-1"
+      role_arn: "arn:aws:iam::111111111111:role/TerraformDeployRole"
+    snowflake:
+      account: "acme.us-east-1"
+      warehouse: "DEPLOY_WH"
+      database: "ACME_DB"
+    terraform_dir: "terraform/clients/acme_corp"
+    tags:
+      tier: "enterprise"
+      region: "us"
+
+  globex_inc:
+    name: "Globex Inc"
+    enabled: true
+    environments:
+      - dev
+      - prod
+    aws:
+      account_id: "222222222222"
+      region: "us-west-2"
+      role_arn: "arn:aws:iam::222222222222:role/TerraformDeployRole"
+    snowflake:
+      account: "globex.us-west-2"
+      warehouse: "DEPLOY_WH"
+      database: "GLOBEX_DB"
+    terraform_dir: "terraform/clients/globex_inc"
+    tags:
+      tier: "standard"
+      region: "us"
+
+  initech:
+    name: "Initech"
+    enabled: true
+    environments:
+      - dev
+      - staging
+      - prod
+    aws:
+      account_id: "333333333333"
+      region: "eu-west-1"
+      role_arn: "arn:aws:iam::333333333333:role/TerraformDeployRole"
+    snowflake:
+      account: "initech.eu-west-1"
+      warehouse: "DEPLOY_WH"
+      database: "INITECH_DB"
+    terraform_dir: "terraform/clients/initech"
+    tags:
+      tier: "enterprise"
+      region: "eu"
+
+  umbrella_corp:
+    name: "Umbrella Corporation"
+    enabled: true
+    environments:
+      - dev
+      - prod
+    aws:
+      account_id: "444444444444"
+      region: "ap-southeast-1"
+      role_arn: "arn:aws:iam::444444444444:role/TerraformDeployRole"
+    snowflake:
+      account: "umbrella.ap-southeast-1"
+      warehouse: "DEPLOY_WH"
+      database: "UMBRELLA_DB"
+    terraform_dir: "terraform/clients/umbrella_corp"
+    tags:
+      tier: "standard"
+      region: "apac"
+
+# Global settings
+settings:
+  terraform_version: "1.6.0"
+  parallelism: 10
+  plan_only_branches:
+    - ".*"  # All branches run plan only
+  apply_branches:
+    - "main"
+    - "release/.*"
+
+  # Paths that trigger all clients to run (shared infrastructure)
+  global_trigger_paths:
+    - "terraform/modules/**"
+    - "manifests/**"
+    - ".circleci/**"
